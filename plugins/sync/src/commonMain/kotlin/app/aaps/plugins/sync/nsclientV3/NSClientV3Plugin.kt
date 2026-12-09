@@ -996,6 +996,14 @@ class NSClientV3Plugin(
 
                     404  -> {
                         nsClientRepository.addLog("◄ NOT_FOUND", "${dataPair.value::class.simpleName} ${result.errorResponse}")
+                        // Same as for treatments: a valid glucose value that NS does not have never takes an update,
+                        // and holding it held back every newer glucose value for 5 upload passes. Send it as a
+                        // CREATE instead. NS deduplicates entries by date and type, so this never makes a copy.
+                        if (operation == Operation.UPDATE && dataPair.value.isValid && !id.isNullOrEmpty()) {
+                            clearUpdateRetry(operation, id)
+                            nsClientRepository.addLog("► RECREATE $collection", "${dataPair::class.simpleName} $id")
+                            return dbOperationEntries(collection, dataPair, progress, Operation.CREATE)
+                        }
                         if (!config.isEnabled(ExternalOptions.IGNORE_NS_V3_ERRORS) &&
                             retryUpdateLater(operation, id, isDeletion = !dataPair.value.isValid)
                         ) return false
@@ -1052,6 +1060,14 @@ class NSClientV3Plugin(
 
                     404  -> {
                         nsClientRepository.addLog("◄ NOT_FOUND", "${dataPair.value::class.simpleName} ${result.errorResponse}")
+                        // Same as for treatments: a valid calibration that NS does not have never takes an update,
+                        // and holding it held back every newer calibration for 5 upload passes. Send it as a
+                        // CREATE instead. NS deduplicates entries by date and type, so this never makes a copy.
+                        if (operation == Operation.UPDATE && dataPair.value.isValid && !id.isNullOrEmpty()) {
+                            clearUpdateRetry(operation, id)
+                            nsClientRepository.addLog("► RECREATE $collection", "${dataPair::class.simpleName} $id")
+                            return dbOperationCalibrations(collection, dataPair, progress, Operation.CREATE)
+                        }
                         if (!config.isEnabled(ExternalOptions.IGNORE_NS_V3_ERRORS) &&
                             retryUpdateLater(operation, id, isDeletion = !dataPair.value.isValid)
                         ) return false
