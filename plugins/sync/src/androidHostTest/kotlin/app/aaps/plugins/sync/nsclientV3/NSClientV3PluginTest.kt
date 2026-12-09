@@ -3,6 +3,7 @@ package app.aaps.plugins.sync.nsclientV3
 import app.aaps.core.data.model.BCR
 import app.aaps.core.data.model.BS
 import app.aaps.core.data.model.CA
+import app.aaps.core.data.model.CAL
 import app.aaps.core.data.model.DS
 import app.aaps.core.data.model.EB
 import app.aaps.core.data.model.EPS
@@ -37,7 +38,10 @@ import app.aaps.core.keys.StringNonKey
 import app.aaps.core.nssdk.interfaces.NSAndroidClient
 import app.aaps.core.nssdk.localmodel.clientcontrol.AuthorizedClient
 import app.aaps.core.nssdk.localmodel.clientcontrol.ClientState
+import app.aaps.core.nssdk.localmodel.entry.NSMbgV3
+import app.aaps.core.nssdk.localmodel.entry.NSSgvV3
 import app.aaps.core.nssdk.localmodel.treatment.CreateUpdateResponse
+import app.aaps.core.nssdk.localmodel.treatment.NSTreatment
 import app.aaps.core.nssdk.remotemodel.LastModified
 import app.aaps.plugins.sync.SyncStringsValues
 import app.aaps.plugins.sync.nsclientV3.clientcontrol.AuthorizedClientsRepository
@@ -50,6 +54,8 @@ import app.aaps.plugins.sync.nsclientV3.ws.NsLoadExecutor
 import app.aaps.shared.tests.TestBaseWithProfile
 import app.aaps.shared.tests.generatedTextResolver
 import com.google.common.truth.Truth.assertThat
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.reflect.KClass
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -69,13 +75,13 @@ import org.mockito.ArgumentMatchers.anyLong
 import org.mockito.Mock
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
+import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
-import kotlin.reflect.KClass
 
 @Suppress("SpellCheckingInspection")
 @OptIn(ExperimentalAtomicApi::class)
@@ -700,6 +706,127 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
         whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
         whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(500, null, errorResponse = "boom"))
         assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse()
+    }
+
+    // The real NSAndroidClient clears date and utcOffset on the object it is given for an update. The CREATE that
+    // follows a 404 must build the data again, or NS refuses it for a missing date. These answers clear the date the
+    // same way, so the tests below see what the real client does.
+    private fun treatmentUpdateClearsDateThen404() =
+        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenAnswer { invocation ->
+            (invocation.arguments[0] as NSTreatment).date = null
+            CreateUpdateResponse(404, null)
+        }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `404 on UPDATE of a temporary basal recreates it with the same identifier and a date`() = runTest {
+        val temporaryBasal = TB(
+            timestamp = 10000,
+            isValid = true,
+            type = TB.Type.NORMAL,
+            rate = 2.0,
+            isAbsolute = true,
+            duration = 3600000,
+            ids = IDs(nightscoutId = "tb-missing", pumpId = 11000, pumpType = PumpType.DANA_I, pumpSerial = "bbbb")
+        )
+        val dataPair = DataSyncSelector.PairTemporaryBasal(temporaryBasal, 1000)
+        treatmentUpdateClearsDateThen404()
+        whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(201, "tb-missing"))
+
+        assertThat(sut.nsUpdate("treatments", dataPair, "1/3", validProfile)).isTrue()
+
+        val created = argumentCaptor<NSTreatment>()
+        verify(nsAndroidClient).createTreatment(created.capture())
+        assertThat(created.firstValue.identifier).isEqualTo("tb-missing")
+        assertThat(created.firstValue.date).isEqualTo(10000L)
+        assertThat(storeDataForDb.nsIdTemporaryBasals.snapshot()).hasSize(1)
+    }
+
+    // The read-after-write race the retry was made for: NS has the record after all, and answers the CREATE with a
+    // deduplication (200). That is a success too.
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `404 on UPDATE then a deduplicated CREATE moves on`() = runTest {
+        val dataPair = runningModePair("rm-race")
+        treatmentUpdateClearsDateThen404()
+        whenever(nsAndroidClient.createTreatment(anyOrNull()))
+            .thenReturn(CreateUpdateResponse(200, "rm-race", isDeduplication = true, deduplicatedIdentifier = "rm-race"))
+        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
+        verify(nsAndroidClient).createTreatment(anyOrNull())
+    }
+
+    // A recreated record is not counted as a failed update: when it later answers 404 again, it is recreated again
+    // at once and never held.
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `a treatment that keeps answering 404 is recreated every time and never held`() = runTest {
+        val dataPair = runningModePair("rm-again")
+        treatmentUpdateClearsDateThen404()
+        whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(201, "rm-again"))
+        repeat(6) { assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue() }
+        verify(nsAndroidClient, times(6)).createTreatment(anyOrNull())
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `404 on UPDATE of a glucose value recreates it with the same identifier and a date`() = runTest {
+        val dataPair = glucoseValuePair("gv-missing-2")
+        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenAnswer { invocation ->
+            (invocation.arguments[0] as NSSgvV3).date = null
+            CreateUpdateResponse(404, null)
+        }
+        whenever(nsAndroidClient.createSgv(anyOrNull())).thenReturn(CreateUpdateResponse(201, "gv-missing-2"))
+
+        assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isTrue()
+
+        val created = argumentCaptor<NSSgvV3>()
+        verify(nsAndroidClient).createSgv(created.capture())
+        assertThat(created.firstValue.identifier).isEqualTo("gv-missing-2")
+        assertThat(created.firstValue.date).isEqualTo(10000L)
+        assertThat(storeDataForDb.nsIdGlucoseValues.snapshot()).hasSize(1)
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `404 on UPDATE of a glucose value then a failing CREATE holds the cursor`() = runTest {
+        val dataPair = glucoseValuePair("gv-missing-3")
+        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
+        whenever(nsAndroidClient.createSgv(anyOrNull())).thenReturn(CreateUpdateResponse(500, null, errorResponse = "boom"))
+        assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isFalse()
+    }
+
+    private fun calibrationPair(nsId: String, valid: Boolean = true) =
+        DataSyncSelector.PairCalibrationEntry(
+            CAL(timestamp = 10000, isValid = valid, fingerstickMgdl = 120.0, sensorMgdlAtPairing = 110.0, ids = IDs(nightscoutId = nsId)),
+            1000
+        )
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `404 on UPDATE of a calibration recreates it with the same identifier and a date`() = runTest {
+        val dataPair = calibrationPair("cal-missing")
+        whenever(nsAndroidClient.updateCalibration(anyOrNull())).thenAnswer { invocation ->
+            (invocation.arguments[0] as NSMbgV3).date = null
+            CreateUpdateResponse(404, null)
+        }
+        whenever(nsAndroidClient.createCalibration(anyOrNull())).thenReturn(CreateUpdateResponse(201, "cal-missing"))
+
+        assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isTrue()
+
+        val created = argumentCaptor<NSMbgV3>()
+        verify(nsAndroidClient).createCalibration(created.capture())
+        assertThat(created.firstValue.identifier).isEqualTo("cal-missing")
+        assertThat(created.firstValue.date).isEqualTo(10000L)
+        assertThat(storeDataForDb.nsIdCalibrationEntries.snapshot()).hasSize(1)
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `404 on deleting a calibration is not recreated`() = runTest {
+        val dataPair = calibrationPair("cal-del", valid = false)
+        whenever(nsAndroidClient.updateCalibration(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
+        assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isTrue()
+        verify(nsAndroidClient, never()).createCalibration(anyOrNull())
     }
 
     @Test
