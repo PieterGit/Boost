@@ -580,6 +580,8 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
     // ---- 404/400-on-UPDATE bounded retry (NS read-after-write race fix) ----
     // nsUpdate()'s Boolean return is what DataSyncSelectorV3 uses to advance the cursor:
     // false = held (retry next round, cursor NOT advanced), true = advance.
+    // Treatments no longer retry a 404 on a valid record: they recreate it (tests further down).
+    // Glucose values keep the bounded retry.
 
     private fun runningModePair(nsId: String, valid: Boolean = true, syncId: Long = 1000) =
         DataSyncSelector.PairRunningMode(
@@ -587,31 +589,46 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
             syncId
         )
 
+    private fun glucoseValuePair(nsId: String, valid: Boolean = true, syncId: Long = 1000) =
+        DataSyncSelector.PairGlucoseValue(
+            GV(
+                timestamp = 10000,
+                isValid = valid,
+                raw = 101.0,
+                value = 99.0,
+                trendArrow = TrendArrow.DOUBLE_UP,
+                noise = 1.0,
+                sourceSensor = SourceSensor.DEXCOM_G6,
+                ids = IDs(nightscoutId = nsId)
+            ),
+            syncId
+        )
+
     @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    fun `404 on UPDATE of a valid record is retried (cursor held) up to the cap then gives up`() = runTest {
-        val dataPair = runningModePair("rm-retry")
-        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
+    fun `404 on UPDATE of a valid glucose value is retried (cursor held) up to the cap then gives up`() = runTest {
+        val dataPair = glucoseValuePair("gv-retry")
+        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
         // first (maxUpdateRetries - 1) attempts -> retry -> false -> cursor NOT advanced
-        repeat(4) { assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse() }
+        repeat(4) { assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isFalse() }
         // cap reached -> give up -> true -> cursor advances (queue not wedged)
-        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
+        assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isTrue()
     }
 
     @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun `two different records 404ing on UPDATE do not thrash the per-id retry counter`() = runTest {
-        val a = runningModePair("rm-A", syncId = 1000)
-        val b = runningModePair("rm-B", syncId = 1001)
-        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
+        val a = glucoseValuePair("gv-A", syncId = 1000)
+        val b = glucoseValuePair("gv-B", syncId = 1001)
+        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
         // interleaved, as in a single doUpload pass — each id is counted independently
         repeat(4) {
-            assertThat(sut.nsUpdate("treatments", a, "1/3")).isFalse()
-            assertThat(sut.nsUpdate("treatments", b, "1/3")).isFalse()
+            assertThat(sut.nsUpdate("entries", a, "1/3")).isFalse()
+            assertThat(sut.nsUpdate("entries", b, "1/3")).isFalse()
         }
         // both reach the cap and give up independently (a single shared slot never would)
-        assertThat(sut.nsUpdate("treatments", a, "1/3")).isTrue()
-        assertThat(sut.nsUpdate("treatments", b, "1/3")).isTrue()
+        assertThat(sut.nsUpdate("entries", a, "1/3")).isTrue()
+        assertThat(sut.nsUpdate("entries", b, "1/3")).isTrue()
     }
 
     @Test
@@ -621,6 +638,30 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
         whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
         // a successful idempotent delete surfaces as 404 -> must advance immediately, not retry
         assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
+        // and it is not recreated
+        verify(nsAndroidClient, never()).createTreatment(anyOrNull())
+    }
+
+    // A valid treatment that NS does not have answers 404 on every update. Held for 5 passes, it kept every newer record
+    // of the collection (all temporary basals behind it) from Nightscout, and was then dropped.
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `404 on UPDATE of a valid treatment recreates it and moves on`() = runTest {
+        val dataPair = runningModePair("rm-missing")
+        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
+        whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(201, "rm-missing"))
+        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
+        verify(nsAndroidClient).createTreatment(anyOrNull())
+        assertThat(storeDataForDb.nsIdRunningModes.snapshot()).hasSize(1)
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `404 on UPDATE then a failing CREATE holds the cursor`() = runTest {
+        val dataPair = runningModePair("rm-missing-2")
+        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
+        whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(500, null, errorResponse = "boom"))
+        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse()
     }
 
     @Test
@@ -632,19 +673,62 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
         assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
     }
 
+    // NS answers 410 (Gone) to an update of a document that was deleted on NS, and it never takes that update. Held, the
+    // same PATCH went out on every sync cycle and nothing after it in the collection was uploaded.
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `410 on UPDATE of a treatment moves on at once`() = runTest {
+        val dataPair = runningModePair("rm-gone")
+        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(410, null))
+        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun `410 on UPDATE of a glucose value or a food moves on at once`() = runTest {
+        val glucoseValue = GV(
+            timestamp = 10000,
+            isValid = true,
+            raw = 101.0,
+            value = 99.0,
+            trendArrow = TrendArrow.DOUBLE_UP,
+            noise = 1.0,
+            sourceSensor = SourceSensor.DEXCOM_G6,
+            ids = IDs(nightscoutId = "gv-gone")
+        )
+        val food = FD(
+            isValid = true,
+            name = "name",
+            category = "category",
+            subCategory = "subcategory",
+            portion = 2.0,
+            carbs = 20,
+            fat = 21,
+            protein = 22,
+            energy = 23,
+            unit = "g",
+            gi = 25,
+            ids = IDs(nightscoutId = "food-gone")
+        )
+        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(410, null))
+        whenever(nsAndroidClient.updateFood(anyOrNull())).thenReturn(CreateUpdateResponse(410, null))
+        assertThat(sut.nsUpdate("entries", DataSyncSelector.PairGlucoseValue(glucoseValue, 1000), "1/3")).isTrue()
+        assertThat(sut.nsUpdate("food", DataSyncSelector.PairFood(food, 1000), "1/3")).isTrue()
+    }
+
     @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun `a successful UPDATE clears the retry counter and restores the full budget`() = runTest {
-        val dataPair = runningModePair("rm-clear")
-        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
-        repeat(3) { assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse() } // count = 3
+        val dataPair = glucoseValuePair("gv-clear")
+        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
+        repeat(3) { assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isFalse() } // count = 3
         // a success resets the per-id counter
-        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(200, null))
-        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
+        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(200, null))
+        assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isTrue()
         // failing again gets the full budget back: 4 more held attempts, then give up
-        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
-        repeat(4) { assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse() }
-        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
+        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
+        repeat(4) { assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isFalse() }
+        assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isTrue()
     }
 
     @Test

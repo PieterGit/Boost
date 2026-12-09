@@ -866,6 +866,10 @@ class NSClientV3Plugin(
     // single slot, because doUpload() runs all collections in one pass and several share a handler.
     // Deliberately NOT retried: 400 (deterministic bad request) and deletions (the NS SDK reports a
     // successful idempotent delete as 404, see NSAndroidClientImpl.updateXxx).
+    // A 410 (Gone) is not retried either: NS keeps a deleted document as deleted and never takes an
+    // update for it. Before, it went to the error branch, the cursor stayed, and the same PATCH was
+    // sent on every sync cycle for ever, so nothing after it in that collection was uploaded. The
+    // document is not created again: someone deleted it on NS.
     private val failedUpdateCounts = HashMap<String, Int>()
     private val maxUpdateRetries = 5
 
@@ -988,6 +992,7 @@ class NSClientV3Plugin(
 
                     201  -> nsClientRepository.addLog("◄ ADDED", "OK ${dataPair.value::class.simpleName}")
                     400  -> nsClientRepository.addLog("◄ FAIL", "${dataPair.value::class.simpleName} ${result.errorResponse}")
+                    410  -> nsClientRepository.addLog("◄ GONE", "${dataPair.value::class.simpleName} ${result.errorResponse}")
 
                     404  -> {
                         nsClientRepository.addLog("◄ NOT_FOUND", "${dataPair.value::class.simpleName} ${result.errorResponse}")
@@ -1043,6 +1048,7 @@ class NSClientV3Plugin(
 
                     201  -> nsClientRepository.addLog("◄ ADDED", "OK ${dataPair.value::class.simpleName}")
                     400  -> nsClientRepository.addLog("◄ FAIL", "${dataPair.value::class.simpleName} ${result.errorResponse}")
+                    410  -> nsClientRepository.addLog("◄ GONE", "${dataPair.value::class.simpleName} ${result.errorResponse}")
 
                     404  -> {
                         nsClientRepository.addLog("◄ NOT_FOUND", "${dataPair.value::class.simpleName} ${result.errorResponse}")
@@ -1098,6 +1104,7 @@ class NSClientV3Plugin(
 
                     201  -> nsClientRepository.addLog("◄ ADDED", "OK ${dataPair.value::class.simpleName}")
                     400  -> nsClientRepository.addLog("◄ FAIL", "${dataPair.value::class.simpleName} ${result.errorResponse}")
+                    410  -> nsClientRepository.addLog("◄ GONE", "${dataPair.value::class.simpleName} ${result.errorResponse}")
 
                     404  -> {
                         nsClientRepository.addLog("◄ NOT_FOUND", "${dataPair.value::class.simpleName} ${result.errorResponse}")
@@ -1174,9 +1181,22 @@ class NSClientV3Plugin(
 
                         201  -> nsClientRepository.addLog("◄ ADDED", "OK ${dataPair.value::class.simpleName}")
                         400  -> nsClientRepository.addLog("◄ FAIL", "${dataPair.value::class.simpleName} ${result.errorResponse}")
+                        410  -> nsClientRepository.addLog("◄ GONE", "${dataPair.value::class.simpleName} ${result.errorResponse}")
 
                         404  -> {
                             nsClientRepository.addLog("◄ NOT_FOUND", "${dataPair.value::class.simpleName} ${result.errorResponse}")
+                            // A valid treatment that NS does not have (removed there by hand or with a
+                            // V1 delete, or a new NS database while AAPS kept the old ids) never takes an
+                            // update. Retrying it held back every newer record of the collection for 5
+                            // sync passes, and then the change was dropped. Send it as a CREATE with the
+                            // same identifier instead: NS inserts it, or, in the read-after-write race
+                            // the retry was made for, deduplicates onto the record it already has. The
+                            // CREATE builds the data again, because updateTreatment() cleared its date.
+                            if (operation == Operation.UPDATE && (dataPair.value as? HasIDs)?.isValid == true && !id.isNullOrEmpty()) {
+                                clearUpdateRetry(operation, id)
+                                nsClientRepository.addLog("► RECREATE $collection", "${dataPair::class.simpleName} $id")
+                                return dbOperationTreatments(collection, dataPair, progress, Operation.CREATE, profile)
+                            }
                             if (!config.isEnabled(ExternalOptions.IGNORE_NS_V3_ERRORS) &&
                                 retryUpdateLater(operation, id, isDeletion = (dataPair.value as? HasIDs)?.isValid == false)
                             ) return false
