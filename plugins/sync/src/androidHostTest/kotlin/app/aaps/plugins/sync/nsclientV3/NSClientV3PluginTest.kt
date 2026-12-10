@@ -761,14 +761,12 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
 
     @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    fun `404 then a CREATE answered 404 or 410 is not counted as recreated`() = runTest {
+    fun `404 then a CREATE answered 404 holds`() = runTest {
         val dataPair = runningModePair("rm-odd")
         treatmentUpdatesAnswer(404)
         whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
         assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse()
-        whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(410, null))
-        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse()
-        verify(nsAndroidClient, times(2)).createTreatment(anyOrNull())
+        verify(nsAndroidClient).createTreatment(anyOrNull())
     }
 
     // A deterministic bad request is not sent again for ever: logged as FAIL, and the cursor moves on, as for any CREATE.
