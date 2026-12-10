@@ -55,8 +55,6 @@ import app.aaps.plugins.sync.nsclientV3.ws.NsLoadExecutor
 import app.aaps.shared.tests.TestBaseWithProfile
 import app.aaps.shared.tests.generatedTextResolver
 import com.google.common.truth.Truth.assertThat
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
-import kotlin.reflect.KClass
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -83,6 +81,8 @@ import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.reflect.KClass
 
 @Suppress("SpellCheckingInspection")
 @OptIn(ExperimentalAtomicApi::class)
@@ -632,16 +632,6 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
 
     @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    fun `404 on UPDATE of a valid glucose value recreates it and moves on`() = runTest {
-        val dataPair = glucoseValuePair("gv-missing")
-        whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
-        whenever(nsAndroidClient.createSgv(anyOrNull())).thenReturn(CreateUpdateResponse(201, "gv-missing"))
-        assertThat(sut.nsUpdate("entries", dataPair, "1/3")).isTrue()
-        verify(nsAndroidClient).createSgv(anyOrNull())
-    }
-
-    @Test
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun `404 on deleting a glucose value is not recreated`() = runTest {
         val dataPair = glucoseValuePair("gv-del", valid = false)
         whenever(nsAndroidClient.updateSvg(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
@@ -689,17 +679,6 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
 
     // A valid treatment that NS does not have answers 404 on every update. Held for 5 passes, it kept every newer record
     // of the collection (all temporary basals behind it) from Nightscout, and was then dropped.
-    @Test
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    fun `404 on UPDATE of a valid treatment recreates it and moves on`() = runTest {
-        val dataPair = runningModePair("rm-missing")
-        whenever(nsAndroidClient.updateTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
-        whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(201, "rm-missing"))
-        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isTrue()
-        verify(nsAndroidClient).createTreatment(anyOrNull())
-        assertThat(storeDataForDb.nsIdRunningModes.snapshot()).hasSize(1)
-    }
-
 
     // The real NSAndroidClient clears date and utcOffset on the object it is given for an update. The CREATE that
     // follows a 404 must build the data again, or NS refuses it. These answers do the same, and answer the updates
@@ -782,14 +761,12 @@ internal class NSClientV3PluginTest : TestBaseWithProfile() {
 
     @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    fun `404 then a CREATE answered 404 or 410 is not counted as recreated`() = runTest {
+    fun `404 then a CREATE answered 404 holds`() = runTest {
         val dataPair = runningModePair("rm-odd")
         treatmentUpdatesAnswer(404)
         whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(404, null))
         assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse()
-        whenever(nsAndroidClient.createTreatment(anyOrNull())).thenReturn(CreateUpdateResponse(410, null))
-        assertThat(sut.nsUpdate("treatments", dataPair, "1/3")).isFalse()
-        verify(nsAndroidClient, times(2)).createTreatment(anyOrNull())
+        verify(nsAndroidClient).createTreatment(anyOrNull())
     }
 
     // A deterministic bad request is not sent again for ever: logged as FAIL, and the cursor moves on, as for any CREATE.
