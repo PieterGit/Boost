@@ -1018,13 +1018,10 @@ class NSClientV3Plugin(
                     dataPair.value.ids.nightscoutId = it
                     storeDataForDb.addToNsIdGlucoseValues(dataPair.value)
                 }
-                if (recovery && operation == Operation.CREATE) when (result.response) {
-                    201, 400 -> Unit // recreated, or refused for good (logged above)
-                    // NS matched a stored record (same id, or an API v1 record by time) and, with WRITE_RESEND=acknowledge,
-                    // may not have written it. Send the change once more as an update to the id it answered with.
-                    200      -> return dbOperationEntries(collection, dataPair, progress, Operation.UPDATE, recovery = true)
-                    else     -> return false // 410, which NS never answers to a POST: not recreated, hold
-                }
+                // 200 to the recovery CREATE: NS matched a stored record and, with WRITE_RESEND=acknowledge, may not
+                // have written it. Send the change once more as an update to the id it answered with.
+                if (recovery && operation == Operation.CREATE && result.response == 200)
+                    return dbOperationEntries(collection, dataPair, progress, Operation.UPDATE, recovery = true)
                 slowDown()
                 return true
             }
@@ -1086,13 +1083,10 @@ class NSClientV3Plugin(
                     dataPair.value.ids.nightscoutId = it
                     storeDataForDb.addToNsIdCalibrationEntries(dataPair.value)
                 }
-                if (recovery && operation == Operation.CREATE) when (result.response) {
-                    201, 400 -> Unit // recreated, or refused for good (logged above)
-                    // NS matched a stored record (same id, or an API v1 record by time) and, with WRITE_RESEND=acknowledge,
-                    // may not have written it. Send the change once more as an update to the id it answered with.
-                    200      -> return dbOperationCalibrations(collection, dataPair, progress, Operation.UPDATE, recovery = true)
-                    else     -> return false // 410, which NS never answers to a POST: not recreated, hold
-                }
+                // 200 to the recovery CREATE: NS matched a stored record and, with WRITE_RESEND=acknowledge, may not
+                // have written it. Send the change once more as an update to the id it answered with.
+                if (recovery && operation == Operation.CREATE && result.response == 200)
+                    return dbOperationCalibrations(collection, dataPair, progress, Operation.UPDATE, recovery = true)
                 slowDown()
                 return true
             }
@@ -1284,13 +1278,10 @@ class NSClientV3Plugin(
                             }
                         }
                     }
-                    if (recovery && operation == Operation.CREATE) when (result.response) {
-                        201, 400 -> Unit // recreated, or refused for good (logged above)
-                        // NS matched a stored record (same id, or an API v1 record by time) and, with WRITE_RESEND=acknowledge,
-                        // may not have written it. Send the change once more as an update to the id it answered with.
-                        200      -> return dbOperationTreatments(collection, dataPair, progress, Operation.UPDATE, profile, recovery = true)
-                        else     -> return false // 410, which NS never answers to a POST: not recreated, hold
-                    }
+                    // 200 to the recovery CREATE: NS matched a stored record and, with WRITE_RESEND=acknowledge, may not
+                    // have written it. Send the change once more as an update to the id it answered with.
+                    if (recovery && operation == Operation.CREATE && result.response == 200)
+                        return dbOperationTreatments(collection, dataPair, progress, Operation.UPDATE, profile, recovery = true)
                     slowDown()
                     return true
                 }
